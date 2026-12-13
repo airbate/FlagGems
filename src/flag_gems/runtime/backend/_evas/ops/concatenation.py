@@ -10,10 +10,37 @@ from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
+from ..utils.inference_views import materialize_detached_inference_view
 from ..utils.int64 import fp32_from_words
 from .gather import _word_buffer
 
 logger = logging.getLogger(__name__)
+
+
+@libentry()
+@triton.jit
+def _copy_piece_2d(
+    src,
+    dst,
+    s1,
+    ss0,
+    ss1,
+    ds0,
+    ds1,
+    dst_base,
+    count,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lanes = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int32)
+    valid = lanes < count
+    c1 = lanes % s1
+    c0 = lanes // s1
+    source = c0 * ss0 + c1 * ss1
+    destination = dst_base + c0 * ds0 + c1 * ds1
+    for word in tl.static_range(WORDS):
+        value = tl.load(src + source * WORDS + word, valid, other=0)
+        tl.store(dst + destination * WORDS + word, value, valid)
 
 
 @libentry()
@@ -25,16 +52,16 @@ def _copy_piece(
     src_strides: tl.constexpr,
     dst_strides: tl.constexpr,
     dim: tl.constexpr,
-    start: tl.constexpr,
-    count: tl.constexpr,
+    start,
+    count,
     WORDS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    lanes = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    lanes = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int32)
     valid = lanes < count
     remaining = lanes
-    source = tl.full((BLOCK,), 0, tl.int32)
-    destination = tl.full((BLOCK,), start * dst_strides[dim], tl.int32)
+    source = tl.zeros((BLOCK,), tl.int32)
+    destination = tl.zeros((BLOCK,), tl.int32) + start * dst_strides[dim]
     for axis in tl.static_range(len(shape) - 1, -1, -1):
         coordinate = remaining % shape[axis]
         remaining //= shape[axis]
@@ -192,22 +219,41 @@ def _copy_pieces(pieces, out, dim, min_ndim=0, stacked=False):
     for tensor in pieces:
         shape, _ = _geometry(tensor, dim, min_ndim, stacked)
         if tensor.numel():
+            tensor = materialize_detached_inference_view(tensor)
             source = _cast_input(tensor, out.dtype)
             shape, strides = _geometry(source, dim, min_ndim, stacked)
-            _copy_piece[(triton.cdiv(source.numel(), 512),)](
-                _word_buffer(source, words),
-                destination,
-                shape,
-                strides,
-                tuple(out.stride()),
-                dim,
-                start,
-                source.numel(),
-                WORDS=words,
-                BLOCK=512,
-                num_warps=1,
-                num_stages=1,
-            )
+            out_strides = tuple(out.stride())
+            if len(shape) == 2:
+                _copy_piece_2d[(triton.cdiv(source.numel(), 512),)](
+                    _word_buffer(source, words),
+                    destination,
+                    shape[1],
+                    strides[0],
+                    strides[1],
+                    out_strides[0],
+                    out_strides[1],
+                    start * out_strides[dim],
+                    source.numel(),
+                    WORDS=words,
+                    BLOCK=512,
+                    num_warps=1,
+                    num_stages=1,
+                )
+            else:
+                _copy_piece[(triton.cdiv(source.numel(), 512),)](
+                    _word_buffer(source, words),
+                    destination,
+                    shape,
+                    strides,
+                    out_strides,
+                    dim,
+                    start,
+                    source.numel(),
+                    WORDS=words,
+                    BLOCK=512,
+                    num_warps=1,
+                    num_stages=1,
+                )
         start += shape[dim]
     return out
 
@@ -402,16 +448,16 @@ def _split_piece(
     src_strides: tl.constexpr,
     dst_strides: tl.constexpr,
     dim: tl.constexpr,
-    start: tl.constexpr,
-    count: tl.constexpr,
+    start,
+    count,
     WORDS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    lanes = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    lanes = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int32)
     valid = lanes < count
     remaining = lanes
-    source = tl.full((BLOCK,), start * src_strides[dim], tl.int32)
-    destination = tl.full((BLOCK,), 0, tl.int32)
+    source = tl.zeros((BLOCK,), tl.int32) + start * src_strides[dim]
+    destination = tl.zeros((BLOCK,), tl.int32)
     for axis in tl.static_range(len(shape) - 1, -1, -1):
         coordinate = remaining % shape[axis]
         remaining //= shape[axis]
